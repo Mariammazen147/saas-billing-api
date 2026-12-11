@@ -1,8 +1,11 @@
 """Billing business logic. Views and Celery tasks call these functions;
 they never change billing state directly.
 
-All functions expect the tenant to be active (request or tenant_context()).
+Functions expect the tenant to be active (request or tenant_context()),
+except the batch jobs at the bottom, which loop over all tenants.
 """
+
+import logging
 
 from datetime import date, timedelta
 from decimal import Decimal
@@ -13,12 +16,15 @@ from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
 
+from apps.tenants.context import tenant_context
 from apps.tenants.models import Tenant
 
 from .exceptions import BillingError
 from .models import Customer, Invoice, InvoiceLineItem, Plan, Subscription
 from .money import round_to_minor
 from .proration import calculate_proration
+
+logger = logging.getLogger(__name__)
 
 
 # --- Billing periods -----------------------------------------------------------------
@@ -283,3 +289,66 @@ def cancel_subscription(subscription: Subscription, *, at_period_end: bool = Tru
         subscription.canceled_at = timezone.now()
     subscription.save()
     return subscription
+
+
+# --- Renewals (run by Celery beat) -------------------------------------------------------
+
+
+def renew_subscription(subscription_id: int, today: date) -> list[Invoice]:
+    """Advance a subscription over every period that has ended by `today`,
+    invoicing each new period. Catches up if the job didn't run for a while.
+
+    Safe to run twice: the row lock makes concurrent runs wait, and once a
+    period has been advanced, `current_period_end > today` so nothing happens.
+    """
+    invoices = []
+    with transaction.atomic():
+        subscription = (
+            Subscription.objects.select_for_update().select_related("plan", "customer").get(pk=subscription_id)
+        )
+        while subscription.status != Subscription.Status.CANCELED and subscription.current_period_end <= today:
+            if subscription.cancel_at_period_end:
+                subscription.status = Subscription.Status.CANCELED
+                subscription.canceled_at = timezone.now()
+                subscription.save(update_fields=["status", "canceled_at"])
+                break
+
+            was_trialing = subscription.status == Subscription.Status.TRIALING
+            previous_period = (subscription.current_period_start, subscription.current_period_end)
+            if was_trialing:
+                subscription.status = Subscription.Status.ACTIVE
+            subscription.current_period_start = previous_period[1]
+            subscription.current_period_end = period_end_for(
+                previous_period[1], subscription.plan.interval, subscription.billing_anchor
+            )
+            subscription.save()
+            invoices.append(
+                create_period_invoice(
+                    subscription,
+                    billing_reason=Invoice.BillingReason.SUBSCRIPTION_CYCLE,
+                    usage_period=None if was_trialing else previous_period,  # trial usage is free
+                )
+            )
+    return invoices
+
+
+def generate_renewal_invoices(today: date | None = None) -> int:
+    """Renew every subscription whose period has ended, across all tenants.
+
+    Returns the number of invoices created. One failing subscription is logged
+    and skipped so it can't block everyone else's billing.
+    """
+    today = today or timezone.localdate()
+    due = Subscription.unscoped.filter(
+        status__in=[Subscription.Status.TRIALING, Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE],
+        current_period_end__lte=today,
+    ).select_related("tenant")
+
+    created = 0
+    for subscription in due.iterator():
+        with tenant_context(subscription.tenant):
+            try:
+                created += len(renew_subscription(subscription.pk, today))
+            except Exception:
+                logger.exception("Renewal failed for subscription %s", subscription.pk)
+    return created

@@ -110,8 +110,10 @@ TENANT_BASE_DOMAIN = env("TENANT_BASE_DOMAIN", default="billing.localhost")
 
 # --- Billing --------------------------------------------------------------------
 INVOICE_DUE_DAYS = env.int("INVOICE_DUE_DAYS", default=7)
-# Days after the due date on which a failed payment is retried; then the subscription is canceled.
+# Dunning: days after the due date on which payment of an unpaid invoice is retried.
 DUNNING_RETRY_SCHEDULE_DAYS = [1, 3, 5]
+# Days after the due date on which we give up and cancel the subscription.
+DUNNING_GIVE_UP_DAYS = 7
 
 # --- Payment provider webhooks -----------------------------------------------------
 PAYMENT_WEBHOOK_SECRET = env("PAYMENT_WEBHOOK_SECRET", default="whsec_dev_secret_change_me")
