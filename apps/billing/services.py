@@ -113,6 +113,32 @@ def void_invoice(invoice: Invoice) -> Invoice:
 
 
 @transaction.atomic
+def mark_invoice_paid(invoice: Invoice) -> Invoice:
+    """open -> paid. Paying an already paid invoice is a no-op.
+
+    A past_due subscription becomes active again once nothing is overdue.
+    """
+    if invoice.status == Invoice.Status.PAID:
+        return invoice
+    if invoice.status != Invoice.Status.OPEN:
+        raise BillingError(f"A {invoice.status} invoice cannot be paid.")
+    invoice.status = Invoice.Status.PAID
+    invoice.paid_at = timezone.now()
+    invoice.next_payment_attempt = None
+    invoice.save(update_fields=["status", "paid_at", "next_payment_attempt"])
+
+    subscription = invoice.subscription
+    if subscription and subscription.status == Subscription.Status.PAST_DUE:
+        still_overdue = subscription.invoices.filter(
+            status=Invoice.Status.OPEN, due_date__lt=timezone.localdate()
+        ).exists()
+        if not still_overdue:
+            subscription.status = Subscription.Status.ACTIVE
+            subscription.save(update_fields=["status"])
+    return invoice
+
+
+@transaction.atomic
 def create_manual_invoice(*, customer: Customer, currency: str, lines: list[dict]) -> Invoice:
     """A one-off draft invoice; it is sent (finalized) separately."""
     invoice = Invoice.objects.create(
