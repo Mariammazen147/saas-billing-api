@@ -1,0 +1,10 @@
+[run]
+source = apps, config
+omit =
+    */migrations/*
+    config/wsgi.py
+    config/asgi.py
+
+[report]
+show_missing = True
+skip_covered = True
