@@ -1,0 +1,165 @@
+from django.db import IntegrityError, transaction
+from drf_spectacular.utils import OpenApiParameter, extend_schema
+from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from apps.tenants.views import TenantScopedViewSetMixin
+
+from . import services
+from .models import Customer, Invoice, Plan, Subscription, UsageRecord
+from .serializers import (
+    CancelSubscriptionSerializer,
+    ChangePlanSerializer,
+    CustomerSerializer,
+    InvoiceSerializer,
+    ManualInvoiceCreateSerializer,
+    PlanSerializer,
+    SubscriptionCreateSerializer,
+    SubscriptionSerializer,
+    UsageRecordSerializer,
+)
+
+
+class FilterByQueryParamsMixin:
+    """Simple exact-match filters from the query string, e.g. ?status=open."""
+
+    filter_fields: tuple[str, ...] = ()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        for field in self.filter_fields:
+            value = self.request.query_params.get(field)
+            if value:
+                queryset = queryset.filter(**{field: value})
+        return queryset
+
+
+class PlanViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
+    """Plans can be created and renamed/deactivated, never deleted or repriced."""
+
+    model = Plan
+    serializer_class = PlanSerializer
+    http_method_names = ["get", "post", "patch"]
+
+    def get_queryset(self):
+        return super().get_queryset().order_by("id")
+
+
+class CustomerViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
+    model = Customer
+    serializer_class = CustomerSerializer
+    http_method_names = ["get", "post", "patch"]
+
+    def get_queryset(self):
+        return super().get_queryset().order_by("id")
+
+
+@extend_schema(parameters=[OpenApiParameter("status"), OpenApiParameter("customer", int)])
+class SubscriptionViewSet(
+    FilterByQueryParamsMixin,
+    TenantScopedViewSetMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    model = Subscription
+    serializer_class = SubscriptionSerializer
+    filter_fields = ("status", "customer")
+
+    def get_queryset(self):
+        return super().get_queryset().order_by("id")
+
+    @extend_schema(request=SubscriptionCreateSerializer, responses={201: SubscriptionSerializer})
+    def create(self, request, *args, **kwargs):
+        serializer = SubscriptionCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        subscription = services.create_subscription(**serializer.validated_data)
+        return Response(SubscriptionSerializer(subscription).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(request=ChangePlanSerializer, responses={200: SubscriptionSerializer})
+    @action(detail=True, methods=["post"], url_path="change-plan")
+    def change_plan(self, request, pk=None):
+        """Switch plan now. An upgrade creates a proration invoice; a downgrade adds credit."""
+        subscription = self.get_object()
+        serializer = ChangePlanSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        invoice = services.change_plan(subscription, serializer.validated_data["plan"])
+        subscription.refresh_from_db()
+        data = SubscriptionSerializer(subscription).data
+        data["proration_invoice"] = InvoiceSerializer(invoice).data if invoice else None
+        return Response(data)
+
+    @extend_schema(request=CancelSubscriptionSerializer, responses={200: SubscriptionSerializer})
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        subscription = self.get_object()
+        serializer = CancelSubscriptionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        services.cancel_subscription(subscription, **serializer.validated_data)
+        return Response(SubscriptionSerializer(subscription).data)
+
+
+@extend_schema(parameters=[OpenApiParameter("status"), OpenApiParameter("customer", int)])
+class InvoiceViewSet(
+    FilterByQueryParamsMixin,
+    TenantScopedViewSetMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Invoices are created by the system (subscriptions) or manually as drafts."""
+
+    model = Invoice
+    serializer_class = InvoiceSerializer
+    filter_fields = ("status", "customer")
+
+    def get_queryset(self):
+        return super().get_queryset().prefetch_related("lines").order_by("-id")
+
+    @extend_schema(request=ManualInvoiceCreateSerializer, responses={201: InvoiceSerializer})
+    def create(self, request, *args, **kwargs):
+        serializer = ManualInvoiceCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        invoice = services.create_manual_invoice(**serializer.validated_data)
+        return Response(InvoiceSerializer(invoice).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(request=None, responses={200: InvoiceSerializer})
+    @action(detail=True, methods=["post"])
+    def finalize(self, request, pk=None):
+        invoice = services.finalize_invoice(self.get_object())
+        return Response(InvoiceSerializer(invoice).data)
+
+    @extend_schema(request=None, responses={200: InvoiceSerializer})
+    @action(detail=True, methods=["post"])
+    def void(self, request, pk=None):
+        invoice = services.void_invoice(self.get_object())
+        return Response(InvoiceSerializer(invoice).data)
+
+
+class UsageRecordViewSet(
+    TenantScopedViewSetMixin, mixins.ListModelMixin, mixins.CreateModelMixin, viewsets.GenericViewSet
+):
+    """Report metered usage. Re-sending the same idempotency_key returns the original record."""
+
+    model = UsageRecord
+    serializer_class = UsageRecordSerializer
+
+    def get_queryset(self):
+        return super().get_queryset().order_by("-timestamp")
+
+    def create(self, request, *args, **kwargs):
+        key = request.data.get("idempotency_key")
+        existing = UsageRecord.objects.filter(idempotency_key=key).first()
+        if existing is None:
+            serializer = self.get_serializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            try:
+                with transaction.atomic():
+                    record = serializer.save()
+                return Response(self.get_serializer(record).data, status=status.HTTP_201_CREATED)
+            except IntegrityError:  # a concurrent request with the same key won the race
+                existing = UsageRecord.objects.get(idempotency_key=key)
+        return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)

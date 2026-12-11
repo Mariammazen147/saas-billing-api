@@ -45,3 +45,23 @@ class MembershipFactory(TenantOwnedFactory):
 
     user = factory.SubFactory(UserFactory)
     role = Role.OWNER
+
+
+class PlanFactory(TenantOwnedFactory):
+    class Meta:
+        model = "billing.Plan"
+
+    code = factory.Sequence(lambda n: f"plan-{n}")
+    name = factory.Sequence(lambda n: f"Plan {n}")
+    amount = 30000  # 300.00
+    currency = "EGP"
+    interval = "month"
+    trial_days = 0
+
+
+class CustomerFactory(TenantOwnedFactory):
+    class Meta:
+        model = "billing.Customer"
+
+    name = factory.Faker("company")
+    email = factory.Faker("email")

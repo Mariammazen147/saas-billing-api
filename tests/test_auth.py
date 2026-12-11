@@ -36,9 +36,18 @@ def test_register_rejects_weak_password(api_client):
     assert response.status_code == 400
 
 
+def test_jwt_bearer_token_grants_tenant_access(make_client, owner, tenant):
+    assert make_client(owner, tenant, jwt=True).get("/api/members/").status_code == 200
+
+
+def test_invalid_jwt_is_rejected(api_client, tenant):
+    api_client.credentials(HTTP_AUTHORIZATION="Bearer not-a-token")
+    assert api_client.get("/api/members/", HTTP_X_TENANT=tenant.slug).status_code == 401
+
+
 def test_tenant_list_only_shows_my_tenants(make_client, owner, other_tenant):
     MembershipFactory(tenant=other_tenant)
-    response = make_client(owner).get("/api/tenants/")
+    response = make_client(owner, jwt=True).get("/api/tenants/")
     assert [t["slug"] for t in response.json()["results"]] == ["acme"]
 
 
