@@ -257,7 +257,7 @@ def change_plan(subscription: Subscription, new_plan: Plan, change_date: date | 
 
     Returns the proration invoice for an upgrade, otherwise None.
     """
-    subscription = Subscription.objects.select_for_update().select_related("plan", "customer").get(pk=subscription.pk)
+    subscription = Subscription.objects.select_for_update(of=("self",)).select_related("plan", "customer").get(pk=subscription.pk)
     old_plan = subscription.plan
     if subscription.status == Subscription.Status.CANCELED:
         raise BillingError("A canceled subscription cannot change plans.")
@@ -330,7 +330,7 @@ def renew_subscription(subscription_id: int, today: date) -> list[Invoice]:
     invoices = []
     with transaction.atomic():
         subscription = (
-            Subscription.objects.select_for_update().select_related("plan", "customer").get(pk=subscription_id)
+            Subscription.objects.select_for_update(of=("self",)).select_related("plan", "customer").get(pk=subscription_id)
         )
         while subscription.status != Subscription.Status.CANCELED and subscription.current_period_end <= today:
             if subscription.cancel_at_period_end:
@@ -361,7 +361,7 @@ def renew_subscription(subscription_id: int, today: date) -> list[Invoice]:
 def generate_renewal_invoices(today: date | None = None) -> int:
     """Renew every subscription whose period has ended, across all tenants.
 
-    Returns the number of invoices created. One failing subscription is logged
+    Returns the number of periods invoiced. One failing subscription is logged
     and skipped so it can't block everyone else's billing.
     """
     today = today or timezone.localdate()

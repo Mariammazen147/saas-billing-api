@@ -28,7 +28,8 @@ logger = logging.getLogger(__name__)
 
 def collect_overdue_invoice(invoice_id: int, today: date) -> None:
     with transaction.atomic():
-        invoice = Invoice.objects.select_for_update().select_related("subscription").get(pk=invoice_id)
+        # of=("self",): lock only the invoice row (PostgreSQL cannot lock the nullable side of a join).
+        invoice = Invoice.objects.select_for_update(of=("self",)).select_related("subscription").get(pk=invoice_id)
         if invoice.status != Invoice.Status.OPEN or invoice.due_date >= today:
             return
 
