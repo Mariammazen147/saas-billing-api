@@ -1,4 +1,6 @@
 from django.db import IntegrityError, transaction
+from django.http import HttpResponse
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
@@ -8,6 +10,7 @@ from apps.tenants.views import TenantScopedViewSetMixin
 
 from . import services
 from .models import Customer, Invoice, Plan, Subscription, UsageRecord
+from .pdf import render_invoice_pdf
 from .serializers import (
     CancelSubscriptionSerializer,
     ChangePlanSerializer,
@@ -137,6 +140,15 @@ class InvoiceViewSet(
     def void(self, request, pk=None):
         invoice = services.void_invoice(self.get_object())
         return Response(InvoiceSerializer(invoice).data)
+
+    @extend_schema(responses={(200, "application/pdf"): OpenApiTypes.BINARY})
+    @action(detail=True, methods=["get"])
+    def pdf(self, request, pk=None):
+        invoice = self.get_object()
+        response = HttpResponse(render_invoice_pdf(invoice), content_type="application/pdf")
+        filename = invoice.number or f"draft-{invoice.pk}"
+        response["Content-Disposition"] = f'attachment; filename="{filename}.pdf"'
+        return response
 
 
 class UsageRecordViewSet(
