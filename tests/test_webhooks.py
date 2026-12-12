@@ -51,6 +51,9 @@ def test_valid_event_marks_invoice_paid(api_client, invoice):
     assert invoice.status == Invoice.Status.PAID
     assert invoice.paid_at is not None
     assert WebhookEvent.objects.get().tenant.slug == "acme"
+    from apps.audit.models import AuditLog
+
+    assert AuditLog.objects.get(action="invoice.paid").actor == "payment_webhook"
 
 
 def test_bad_signature_is_rejected(api_client, invoice):

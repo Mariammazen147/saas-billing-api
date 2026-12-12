@@ -6,6 +6,7 @@ belongs to tenant "globex" (B).
 
 import pytest
 
+from apps.audit.models import AuditLog
 from apps.billing.models import Customer, Invoice, Plan, Subscription, UsageRecord
 from apps.billing.services import create_manual_invoice, create_subscription
 from apps.tenants.context import tenant_context
@@ -30,6 +31,7 @@ def tenant_b_data(other_tenant):
             subscription=subscription, quantity=5, timestamp=subscription.created_at, idempotency_key="b-1"
         )
         api_key, _ = ApiKey.generate(name="b key")
+        AuditLog.objects.create(actor="system", action="test", target_type="x", target_id="1")
     return {
         "member": membership,
         "plan": plan,
@@ -58,6 +60,7 @@ MODEL_BY_ENDPOINT = {
     "usage-records": UsageRecord,
     "members": Membership,
     "api-keys": ApiKey,
+    "audit-logs": AuditLog,
 }
 LIST_ENDPOINTS = list(MODEL_BY_ENDPOINT)
 

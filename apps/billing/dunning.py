@@ -17,6 +17,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from apps.audit.services import record
 from apps.payments.provider import get_payment_provider
 from apps.tenants.context import tenant_context
 
@@ -55,6 +56,7 @@ def collect_overdue_invoice(invoice_id: int, today: date) -> None:
                 subscription.status = Subscription.Status.CANCELED
                 subscription.canceled_at = timezone.now()
                 subscription.save(update_fields=["status", "canceled_at"])
+                record("subscription.canceled_for_nonpayment", subscription, changes={"invoice": invoice.number})
                 logger.info("Canceled subscription %s after failed payment retries", subscription.pk)
         invoice.save(update_fields=["payment_attempts", "next_payment_attempt"])
 

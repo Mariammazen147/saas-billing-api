@@ -6,6 +6,7 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from apps.audit.services import actor_from_request, record
 from apps.tenants.views import TenantScopedViewSetMixin
 
 from . import services
@@ -48,6 +49,14 @@ class PlanViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         return super().get_queryset().order_by("id")
 
+    def perform_create(self, serializer):
+        plan = serializer.save()
+        record("plan.created", plan, actor=actor_from_request(self.request), changes=serializer.data)
+
+    def perform_update(self, serializer):
+        plan = serializer.save()
+        record("plan.updated", plan, actor=actor_from_request(self.request), changes=dict(self.request.data))
+
 
 class CustomerViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
     model = Customer
@@ -79,6 +88,12 @@ class SubscriptionViewSet(
         serializer = SubscriptionCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         subscription = services.create_subscription(**serializer.validated_data)
+        record(
+            "subscription.created",
+            subscription,
+            actor=actor_from_request(request),
+            changes={"customer": subscription.customer_id, "plan": subscription.plan_id},
+        )
         return Response(SubscriptionSerializer(subscription).data, status=status.HTTP_201_CREATED)
 
     @extend_schema(request=ChangePlanSerializer, responses={200: SubscriptionSerializer})
@@ -88,8 +103,15 @@ class SubscriptionViewSet(
         subscription = self.get_object()
         serializer = ChangePlanSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        old_plan_id = subscription.plan_id
         invoice = services.change_plan(subscription, serializer.validated_data["plan"])
         subscription.refresh_from_db()
+        record(
+            "subscription.plan_changed",
+            subscription,
+            actor=actor_from_request(request),
+            changes={"plan": [old_plan_id, subscription.plan_id], "proration_invoice": invoice.pk if invoice else None},
+        )
         data = SubscriptionSerializer(subscription).data
         data["proration_invoice"] = InvoiceSerializer(invoice).data if invoice else None
         return Response(data)
@@ -101,6 +123,7 @@ class SubscriptionViewSet(
         serializer = CancelSubscriptionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         services.cancel_subscription(subscription, **serializer.validated_data)
+        record("subscription.canceled", subscription, actor=actor_from_request(request), changes=serializer.data)
         return Response(SubscriptionSerializer(subscription).data)
 
 
@@ -127,18 +150,21 @@ class InvoiceViewSet(
         serializer = ManualInvoiceCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         invoice = services.create_manual_invoice(**serializer.validated_data)
+        record("invoice.created", invoice, actor=actor_from_request(request), changes={"total": invoice.total})
         return Response(InvoiceSerializer(invoice).data, status=status.HTTP_201_CREATED)
 
     @extend_schema(request=None, responses={200: InvoiceSerializer})
     @action(detail=True, methods=["post"])
     def finalize(self, request, pk=None):
         invoice = services.finalize_invoice(self.get_object())
+        record("invoice.finalized", invoice, actor=actor_from_request(request), changes={"number": invoice.number})
         return Response(InvoiceSerializer(invoice).data)
 
     @extend_schema(request=None, responses={200: InvoiceSerializer})
     @action(detail=True, methods=["post"])
     def void(self, request, pk=None):
         invoice = services.void_invoice(self.get_object())
+        record("invoice.voided", invoice, actor=actor_from_request(request))
         return Response(InvoiceSerializer(invoice).data)
 
     @extend_schema(responses={(200, "application/pdf"): OpenApiTypes.BINARY})

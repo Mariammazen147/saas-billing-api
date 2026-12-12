@@ -4,6 +4,7 @@ import logging
 
 from django.db import transaction
 
+from apps.audit.services import record
 from apps.billing.exceptions import BillingError
 from apps.billing.models import Invoice
 from apps.billing.services import mark_invoice_paid
@@ -36,6 +37,7 @@ def handle_invoice_paid(event: WebhookEvent, obj: dict) -> str:
             mark_invoice_paid(invoice)
         except BillingError as exc:  # e.g. the invoice was voided; needs a manual refund
             return f"ignored: {exc}"
+        record("invoice.paid", invoice, actor="payment_webhook", changes={"event": event.event_id})
     return "invoice marked paid"
 
 

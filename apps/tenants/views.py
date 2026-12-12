@@ -5,6 +5,8 @@ from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
+from apps.audit.services import actor_from_request, record
+
 from .context import tenant_context
 from .models import ApiKey, Membership, Role, Tenant
 from .serializers import (
@@ -67,9 +69,20 @@ class MembershipViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         return super().get_queryset().select_related("user").order_by("id")
 
+    def perform_create(self, serializer):
+        membership = serializer.save()
+        record("member.added", membership, actor=actor_from_request(self.request), changes=serializer.data)
+
+    def perform_update(self, serializer):
+        old_role = serializer.instance.role
+        membership = serializer.save()
+        changes = {"username": membership.user.username, "role": [old_role, membership.role]}
+        record("member.updated", membership, actor=actor_from_request(self.request), changes=changes)
+
     def perform_destroy(self, instance):
         if instance.role == Role.OWNER and not Membership.objects.filter(role=Role.OWNER).exclude(pk=instance.pk).exists():
             raise ValidationError("A tenant must keep at least one owner.")
+        record("member.removed", instance, actor=actor_from_request(self.request), changes={"username": instance.user.username})
         instance.delete()
 
 
@@ -97,8 +110,10 @@ class ApiKeyViewSet(
         created_by = request.user if request.user.is_authenticated else None
         api_key, raw_key = ApiKey.generate(name=serializer.validated_data["name"], created_by=created_by)
         api_key.key = raw_key
+        record("api_key.created", api_key, actor=actor_from_request(request), changes={"prefix": api_key.prefix})
         return Response(ApiKeyCreatedSerializer(api_key).data, status=status.HTTP_201_CREATED)
 
     def perform_destroy(self, instance):
         instance.revoked_at = timezone.now()
         instance.save(update_fields=["revoked_at"])
+        record("api_key.revoked", instance, actor=actor_from_request(self.request), changes={"prefix": instance.prefix})
